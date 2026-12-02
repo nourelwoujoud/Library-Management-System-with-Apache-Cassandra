@@ -1,0 +1,82 @@
+# Cluster Apache Cassandra de 3 nœuds pour l'application Bibliothèque.
+#
+#   docker compose up -d          démarre le cluster (3 à 5 minutes, nœuds démarrés un par un)
+#   docker compose ps             les 3 conteneurs doivent passer à "healthy"
+#   docker compose down           arrête (les données sont conservées dans les volumes)
+#   docker compose down -v        arrête ET efface les données
+#
+# Seul cassandra1 publie son port CQL (9042) vers la machine hôte : l'application
+# Streamlit s'y connecte sur 127.0.0.1:9042 et cassandra1 relaie vers les autres nœuds.
+
+x-cassandra-commun: &cassandra-commun
+  image: cassandra:5.0
+  restart: unless-stopped
+  healthcheck:
+    # Le port CQL ne s'ouvre qu'une fois le nœud entièrement entré dans l'anneau.
+    test: ["CMD-SHELL", "cqlsh -e 'SELECT release_version FROM system.local' > /dev/null 2>&1"]
+    interval: 30s
+    timeout: 20s
+    retries: 12
+    start_period: 60s
+
+x-cassandra-env: &cassandra-env
+  CASSANDRA_CLUSTER_NAME: bibliotheque-cluster
+  # cassandra1 est le seed : point d'entrée du gossip. Les nœuds 2 et 3 le contactent
+  # au démarrage pour découvrir le reste de l'anneau.
+  CASSANDRA_SEEDS: cassandra1
+  CASSANDRA_DC: dc1
+  CASSANDRA_ENDPOINT_SNITCH: GossipingPropertyFileSnitch
+  # Nombre de tokens (vnodes) par nœud : 3 nœuds x 16 = 48 tokens sur l'anneau.
+  CASSANDRA_NUM_TOKENS: "16"
+  # Tas JVM réduit pour faire tourner 3 nœuds sur un PC (les deux variables vont ensemble).
+  MAX_HEAP_SIZE: 512M
+  HEAP_NEWSIZE: 128M
+
+services:
+  cassandra1:
+    <<: *cassandra-commun
+    container_name: cassandra1
+    ports:
+      - "9042:9042"
+    environment:
+      <<: *cassandra-env
+      CASSANDRA_RACK: rack1
+    volumes:
+      - cassandra1_data:/var/lib/cassandra
+    networks: [cassandra-net]
+
+  cassandra2:
+    <<: *cassandra-commun
+    container_name: cassandra2
+    environment:
+      <<: *cassandra-env
+      CASSANDRA_RACK: rack2
+    volumes:
+      - cassandra2_data:/var/lib/cassandra
+    networks: [cassandra-net]
+    depends_on:
+      cassandra1:
+        condition: service_healthy
+
+  cassandra3:
+    <<: *cassandra-commun
+    container_name: cassandra3
+    environment:
+      <<: *cassandra-env
+      CASSANDRA_RACK: rack3
+    volumes:
+      - cassandra3_data:/var/lib/cassandra
+    networks: [cassandra-net]
+    # Un seul nœud peut rejoindre l'anneau à la fois : cassandra3 attend que cassandra2 soit prêt.
+    depends_on:
+      cassandra2:
+        condition: service_healthy
+
+volumes:
+  cassandra1_data:
+  cassandra2_data:
+  cassandra3_data:
+
+networks:
+  cassandra-net:
+    driver: bridge
